@@ -15,3 +15,8 @@ ENV/
 .DS_Store
 *.swp
 *~
+
+# Google Drive OAuth credentials and FUSE state
+oauth-client.env
+.gdfuse/
+.gdrive-auth-url

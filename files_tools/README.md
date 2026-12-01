@@ -58,3 +58,14 @@ sudo apt install -y libsqlite3-dev libxcb-cursor0
 gio launch sqlitestudio.desktop # verify it runs
 sudo cp sqlitestudio.desktop /usr/local/share/applications/
 ```
+
+---
+
+## 7. Google Drive FUSE Mount (`google-drive-ocamlfuse`)
+
+Mounts Google Drive as `/media/gdrive` on Ubuntu 26.04 / arm64 using a prebuilt `google-drive-ocamlfuse` 0.9.0 package. Includes OAuth Desktop-client setup, first login with Falkon, read/write verification, unmount/remount commands, and credential-safety notes.
+
+- **Directory:** [`./google-drive-ocamlfuse/`](./google-drive-ocamlfuse/)
+- **Package:** `google-drive-ocamlfuse_0.9.0-1ubuntu1_arm64.deb`
+- **Requirements:** Ubuntu 26.04 / `libfuse3-4` / `fuse3`
+- **Documentation:** See [`google-drive-ocamlfuse/README.md`](./google-drive-ocamlfuse/README.md).
