@@ -1,0 +1,29 @@
+--- sun55i-t527-orangepi-4a-audio.dts.pre_i2c	2026-12-04 01:12:30.686405404 +0300
++++ sun55i-t527-orangepi-4a-audio.dts	2026-12-04 01:12:48.892159145 +0300
+@@ -660,6 +660,14 @@
+ 				drive-strength = <0x0a>;
+ 				phandle = <0x5b>;
+ 			};
++
++			i2c4-pins {
++				pins = "PI0", "PI1";
++				function = "i2c4";
++				allwinner,pinmux = <0x02>;
++				bias-pull-up;
++				phandle = <0x5d>;
++			};
+ 		};
+ 
+ 		pwm@2000c00 {
+@@ -893,7 +901,10 @@
+ 			interrupts = <0x00 0x0e 0x04>;
+ 			clocks = <0x17 0x67>;
+ 			resets = <0x17 0x23>;
+-			status = "disabled";
++			pinctrl-names = "default";
++			pinctrl-0 = <0x5d>;
++			clock-frequency = <0x186a0>;
++			status = "okay";
+ 			#address-cells = <0x01>;
+ 			#size-cells = <0x00>;
+ 		};
