@@ -1,9 +1,10 @@
 # Allwinner T527 Generic I2C4 (`i2c@2503000`) & INA219 Power Monitoring Suite (Linux 6.18.44)
 
 **Target Board:** Orange Pi 4A (Allwinner T527 / `sun55iw3` / `sun55i-t527`)  
+**OS Environment:** Ubuntu 26.04 LTS (`resolute`) — **AurealNix Kubuntu 0.4.1 - Orange Pi 4A** (`IMAGE_ID=aurealnix-opi4a-ubuntu2604-kubuntu-v0.4.1`, [ut-slayer/orangepi-4a-mainline](https://github.com/ut-slayer/orangepi-4a-mainline))  
+**Kernel:** `Linux orangepi-4a 6.18.44-g61025ec85b88 #81 SMP PREEMPT aarch64`  
 **Hardware Block:** Allwinner `I2C4` / `TWI4` Controller (`2503000.i2c`, exposed as `/dev/i2c-1` on mainline `6.18.44`)  
 **Active Header Pins:** Physical **Pin 1 (`3.3V`)**, **Pin 3 (`SDA.4` / `PI1`)**, **Pin 5 (`SCL.4` / `PI0`)**, **Pin 9 (`GND`)** *(leaves Pin 6 & Pin 7 free for the `PWM8` fan)*  
-**Kernel Target:** Mainline Linux `6.18.44-g61025ec85b88` (`aarch64`)  
 **Drivers Used:** Built-in `i2c-mv64xxx` (`CONFIG_I2C_MV64XXX=y`), `i2c-dev` (`CONFIG_I2C_CHARDEV=y`), and native `ina2xx.ko` (`CONFIG_SENSORS_INA2XX=m`) — **zero custom kernel compilation required**
 
 ---
@@ -119,6 +120,21 @@ sudo modprobe ina2xx
 echo ina219 0x40 | sudo tee /sys/bus/i2c/devices/i2c-1/new_device
 echo 100000 | sudo tee /sys/bus/i2c/devices/1-0040/hwmon/hwmon*/shunt_resistor
 ```
+
+#### Using a Different Shunt Resistor
+Neither the DTB nor `scripts/ina219-read.sh` needs to be modified if you swap in a board with a different shunt value—the kernel `ina2xx` driver recalculates `curr1_input` and `power1_input` live whenever `shunt_resistor` is updated (units are **micro-ohms**, $\Omega \times 1{,}000{,}000$):
+
+```bash
+# Pass address and shunt value (in uOhm) directly to ina219-bind.sh (works live):
+sudo ./scripts/ina219-bind.sh 0x40 50000    # 0.05 Ohm (R050)
+sudo ./scripts/ina219-bind.sh 0x40 10000    # 0.01 Ohm (R010)
+sudo ./scripts/ina219-bind.sh 0x40 200000   # 0.20 Ohm (R200)
+
+# Or write directly to sysfs at runtime:
+echo 50000 | sudo tee /sys/bus/i2c/devices/1-0040/hwmon/hwmon*/shunt_resistor
+```
+
+To change the default permanently, edit `SHUNT_UOHM="${2:-100000}"` in `scripts/ina219-bind.sh`.
 
 ### Step 5 — Bound I2C Scan (After Binding `ina2xx.ko` with `Rshunt = 100000 µΩ`)
 ```bash
