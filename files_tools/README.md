@@ -69,3 +69,15 @@ Mounts Google Drive as `/media/gdrive` on Ubuntu 26.04 / arm64 using a prebuilt 
 - **Package:** `google-drive-ocamlfuse_0.9.0-1ubuntu1_arm64.deb`
 - **Requirements:** Ubuntu 26.04 / `libfuse3-4` / `fuse3`
 - **Documentation:** See [`google-drive-ocamlfuse/README.md`](./google-drive-ocamlfuse/README.md).
+
+---
+
+## 8. Patched FreeRDP 3.31.0 Wayland Client (`freerdp-3.31.0-pr14177`)
+
+Native Wayland `wlfreerdp` with the clipboard-dispatch fix from FreeRDP PR #14177 backported to 3.31.0. Fixes the libwayland 1.24 clipboard race that could abort the client during RDP sessions while preserving native Wayland clipboard support.
+
+- **Directory:** [`./freerdp-3.31.0-pr14177/`](./freerdp-3.31.0-pr14177/)
+- **Artifact:** `freerdp-3.31.0-pr14177-aarch64.7z` (self-contained aarch64 client and libraries)
+- **Patches:** Upstream PR patch and the exact applied 3.31.0 backport
+- **Requirements:** aarch64 / Wayland / Ubuntu 26.04 (tested on kernel 6.18.44)
+- **Documentation:** See [`freerdp-3.31.0-pr14177/README.md`](./freerdp-3.31.0-pr14177/README.md).

@@ -1,0 +1,1142 @@
+From ca87249cc6ddd96df48492965eaa596a13b68747 Mon Sep 17 00:00:00 2001
+From: Lorenzo Marroccoli <lollo0296@gmail.com>
+Date: Fri, 13 Nov 2026 13:18:00 +0100
+Subject: [PATCH 1/2] [client,Wayland] Dispatch clipboard Wayland operations on
+ the display thread
+
+---
+ client/Wayland/CMakeLists.txt              |   4 +
+ client/Wayland/test/CMakeLists.txt         |   4 +
+ client/Wayland/test/TestWaylandClipboard.c | 353 +++++++++++++++++++++
+ client/Wayland/wlf_cliprdr.c               | 212 ++++++++++++-
+ client/Wayland/wlf_cliprdr.h               |   4 +
+ client/Wayland/wlfreerdp.c                 |  17 +
+ uwac/include/uwac/uwac.h                   |   7 +
+ uwac/libuwac/CMakeLists.txt                |   2 +-
+ uwac/libuwac/test/CMakeLists.txt           |   4 +
+ uwac/libuwac/test/TestUwacClipboard.c      | 181 +++++++++++
+ uwac/libuwac/uwac-clipboard.c              |  74 ++++-
+ 11 files changed, 836 insertions(+), 26 deletions(-)
+ create mode 100644 client/Wayland/test/CMakeLists.txt
+ create mode 100644 client/Wayland/test/TestWaylandClipboard.c
+ create mode 100644 uwac/libuwac/test/CMakeLists.txt
+ create mode 100644 uwac/libuwac/test/TestUwacClipboard.c
+
+diff --git a/client/Wayland/CMakeLists.txt b/client/Wayland/CMakeLists.txt
+index dc96b7bc9eae..9fdb3dcf9836 100644
+--- a/client/Wayland/CMakeLists.txt
++++ b/client/Wayland/CMakeLists.txt
+@@ -57,3 +57,7 @@ install(TARGETS ${MODULE_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT cli
+ 
+ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "Client/Wayland")
+ generate_and_install_freerdp_man_from_template(${MODULE_NAME} "1" "${FREERDP_API_VERSION}")
++
++if(BUILD_TESTING)
++  add_subdirectory(test)
++endif()
+diff --git a/client/Wayland/test/CMakeLists.txt b/client/Wayland/test/CMakeLists.txt
+new file mode 100644
+index 000000000000..5bf7787d176d
+--- /dev/null
++++ b/client/Wayland/test/CMakeLists.txt
+@@ -0,0 +1,4 @@
++add_executable(TestWaylandClipboard TestWaylandClipboard.c)
++target_link_libraries(TestWaylandClipboard PRIVATE freerdp-client winpr)
++add_test(NAME TestWaylandClipboard COMMAND TestWaylandClipboard)
++set_tests_properties(TestWaylandClipboard PROPERTIES TIMEOUT 30)
+diff --git a/client/Wayland/test/TestWaylandClipboard.c b/client/Wayland/test/TestWaylandClipboard.c
+new file mode 100644
+index 000000000000..8337ef534539
+--- /dev/null
++++ b/client/Wayland/test/TestWaylandClipboard.c
+@@ -0,0 +1,353 @@
++/**
++ * FreeRDP: Wayland clipboard dispatch regression
++ * Licensed under the Apache License, Version 2.0.
++ *
++ * Exercise the actual callback/handoff/read implementation with real WinPR
++ * synchronization and pipes. UWAC is a test double recording caller threads;
++ * no compositor or RDP server is needed.
++ */
++#include <freerdp/config.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++
++#include <winpr/synch.h>
++
++/* Observe the real wait returning on abort so the active-call test uses a
++ * handshake rather than a timing assumption. */
++static HANDLE abortObserved;
++static DWORD observed_wait(DWORD count, const HANDLE* handles, BOOL all, DWORD timeout)
++{
++	const DWORD rc = WaitForMultipleObjects(count, handles, all, timeout);
++	if (abortObserved && (rc == WAIT_OBJECT_0 + 1))
++		SetEvent(abortObserved);
++	return rc;
++}
++#define WaitForMultipleObjects observed_wait
++#include "../wlf_cliprdr.c"
++#undef WaitForMultipleObjects
++
++#define CHECK(x)                                                    \
++	do                                                              \
++	{                                                               \
++		if (!(x))                                                   \
++		{                                                           \
++			fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); \
++			exit(1);                                                \
++		}                                                           \
++	} while (0)
++
++static DWORD owner;
++static atomic_int wrong_thread;
++static atomic_int announcements;
++static atomic_int opens;
++static atomic_int responses;
++static atomic_int data_responses;
++static int write_fd = -1;
++static UwacReturnCode announce_result = UWAC_SUCCESS;
++static BOOL fail_open;
++static HANDLE announce_entered;
++static HANDLE announce_release;
++
++static void check_owner(void)
++{
++	if (GetCurrentThreadId() != owner)
++		atomic_fetch_add(&wrong_thread, 1);
++}
++
++UwacReturnCode UwacClipboardOfferDestroy(UwacSeat* seat)
++{
++	WINPR_UNUSED(seat);
++	check_owner();
++	return UWAC_SUCCESS;
++}
++UwacReturnCode UwacClipboardOfferCreate(UwacSeat* seat, const char* mime)
++{
++	WINPR_UNUSED(seat);
++	WINPR_UNUSED(mime);
++	check_owner();
++	return UWAC_SUCCESS;
++}
++UwacReturnCode UwacClipboardOfferAnnounce(UwacSeat* seat, void* context,
++                                          UwacDataTransferHandler transfer,
++                                          UwacCancelDataTransferHandler cancel)
++{
++	WINPR_UNUSED(seat);
++	WINPR_UNUSED(context);
++	WINPR_UNUSED(transfer);
++	WINPR_UNUSED(cancel);
++	check_owner();
++	atomic_fetch_add(&announcements, 1);
++	if (announce_entered)
++	{
++		SetEvent(announce_entered);
++		WaitForSingleObject(announce_release, INFINITE);
++	}
++	return announce_result;
++}
++int UwacClipboardDataGetFd(UwacSeat* seat, const char* mime)
++{
++	WINPR_UNUSED(seat);
++	WINPR_UNUSED(mime);
++	check_owner();
++	atomic_fetch_add(&opens, 1);
++	if (fail_open)
++		return -1;
++	int fds[2];
++	if (pipe(fds) < 0)
++		return -1;
++	fcntl(fds[0], F_SETFL, O_NONBLOCK);
++	write_fd = fds[1];
++	return fds[0];
++}
++
++static UINT format_response(CliprdrClientContext* context,
++                            const CLIPRDR_FORMAT_LIST_RESPONSE* response)
++{
++	WINPR_UNUSED(context);
++	if (!(response->common.msgFlags & CB_RESPONSE_OK))
++		return ERROR_INTERNAL_ERROR;
++	atomic_fetch_add(&responses, 1);
++	return CHANNEL_RC_OK;
++}
++
++static UINT data_response(CliprdrClientContext* context,
++                          const CLIPRDR_FORMAT_DATA_RESPONSE* response)
++{
++	WINPR_UNUSED(context);
++	WINPR_UNUSED(response);
++	atomic_fetch_add(&data_responses, 1);
++	return CHANNEL_RC_OK;
++}
++
++typedef struct
++{
++	wfClipboard* clipboard;
++	CliprdrClientContext* channel;
++	BOOL read;
++	BOOL request_data;
++	char* data;
++	size_t size;
++	UINT result;
++	HANDLE done;
++} Worker;
++
++static DWORD WINAPI worker(void* arg)
++{
++	Worker* w = arg;
++	if (w->request_data)
++	{
++		const CLIPRDR_FORMAT_DATA_REQUEST request = { .requestedFormatId = CF_UNICODETEXT };
++		w->result = w->channel->ServerFormatDataRequest(w->channel, &request);
++	}
++	else if (w->read)
++		w->data = wlf_cliprdr_read_data(w->clipboard, "text/plain", &w->size);
++	else
++	{
++		/* Borrowed, stack-resident arguments must survive the entire handoff. */
++		char name[] = "HTML Format";
++		CLIPRDR_FORMAT format = { .formatId = 0xc001, .formatName = name };
++		const CLIPRDR_FORMAT_LIST list = { .numFormats = 1, .formats = &format };
++		w->result = w->channel->ServerFormatList(w->channel, &list);
++	}
++	SetEvent(w->done);
++	return 0;
++}
++
++static BOOL start(Worker* w, HANDLE* thread)
++{
++	w->data = nullptr;
++	w->size = 0;
++	w->result = ERROR_INTERNAL_ERROR;
++	w->done = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	CHECK(w->done);
++	*thread = CreateThread(nullptr, 0, worker, w, 0, nullptr);
++	CHECK(*thread);
++	/* If the old callback ran immediately, done wins and the assertion fails. */
++	const HANDLE handles[] = { w->done, wlf_cliprdr_get_event_handle(w->clipboard) };
++	CHECK(WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 5000) == WAIT_OBJECT_0 + 1);
++	CHECK(WaitForSingleObject(w->done, 0) == WAIT_TIMEOUT);
++	return TRUE;
++}
++static BOOL join(Worker* w, HANDLE thread)
++{
++	CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
++	CHECK(CloseHandle(thread));
++	CHECK(CloseHandle(w->done));
++	CHECK(atomic_load(&wrong_thread) == 0);
++	return TRUE;
++}
++
++typedef struct
++{
++	HANDLE abort;
++	Worker* worker;
++	BOOL stayed_alive;
++} AbortActive;
++static DWORD WINAPI abort_active(void* arg)
++{
++	AbortActive* a = arg;
++	WaitForSingleObject(announce_entered, INFINITE);
++	SetEvent(a->abort);
++	WaitForSingleObject(abortObserved, INFINITE);
++	/* The call still borrows the worker's stack while executing. */
++	a->stayed_alive = (WaitForSingleObject(a->worker->done, 0) == WAIT_TIMEOUT);
++	SetEvent(announce_release);
++	return 0;
++}
++
++static BOOL run_tests(wfClipboard* clipboard, CliprdrClientContext* channel, HANDLE abort)
++{
++	Worker w = { .clipboard = clipboard, .channel = channel };
++	HANDLE thread = nullptr;
++	for (size_t i = 0; i < 100; i++)
++	{
++		CHECK(start(&w, &thread));
++		wlf_cliprdr_dispatch(clipboard);
++		CHECK(join(&w, thread));
++		CHECK(w.result == CHANNEL_RC_OK);
++		CHECK(clipboard->numServerFormats == 1);
++		CHECK(strcmp(clipboard->serverFormats[0].formatName, "HTML Format") == 0);
++	}
++	CHECK(atomic_load(&announcements) == 100);
++	CHECK(atomic_load(&responses) == 100);
++	CHECK(WaitForSingleObject(wlf_cliprdr_get_event_handle(clipboard), 0) == WAIT_TIMEOUT);
++
++	/* Forward UWAC errors without a positive format-list response. */
++	announce_result = UWAC_ERROR_INTERNAL;
++	CHECK(start(&w, &thread));
++	wlf_cliprdr_dispatch(clipboard);
++	CHECK(join(&w, thread));
++	CHECK(w.result == ERROR_INTERNAL_ERROR);
++	CHECK(atomic_load(&responses) == 100);
++	announce_result = UWAC_SUCCESS;
++
++	/* Disconnect before the main loop services the queued call. */
++	CHECK(start(&w, &thread));
++	SetEvent(abort);
++	CHECK(join(&w, thread));
++	CHECK(w.result == ERROR_OPERATION_ABORTED);
++	wlf_cliprdr_dispatch(clipboard);
++	CHECK(atomic_load(&announcements) == 101);
++	ResetEvent(abort);
++
++	/* Abort during a call: stack arguments cannot be released prematurely. */
++	announce_entered = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	announce_release = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	abortObserved = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	CHECK(announce_entered && announce_release && abortObserved);
++	CHECK(start(&w, &thread));
++	AbortActive a = { .abort = abort, .worker = &w };
++	HANDLE canceller = CreateThread(nullptr, 0, abort_active, &a, 0, nullptr);
++	CHECK(canceller);
++	wlf_cliprdr_dispatch(clipboard);
++	CHECK(join(&w, thread));
++	CHECK(WaitForSingleObject(canceller, 5000) == WAIT_OBJECT_0);
++	CHECK(a.stayed_alive);
++	CloseHandle(canceller);
++	CloseHandle(announce_entered);
++	CloseHandle(announce_release);
++	CloseHandle(abortObserved);
++	abortObserved = nullptr;
++	announce_entered = announce_release = nullptr;
++	ResetEvent(abort);
++
++	/* Main-thread invocation (channel threading disabled) must not self-wait. */
++	const CLIPRDR_FORMAT fmt = { .formatId = CF_UNICODETEXT };
++	const CLIPRDR_FORMAT_LIST list = { .numFormats = 1, .formats = (CLIPRDR_FORMAT*)&fmt };
++	CHECK(channel->ServerFormatList(channel, &list) == CHANNEL_RC_OK);
++
++	w.read = TRUE;
++	CHECK(start(&w, &thread));
++	wlf_cliprdr_dispatch(clipboard);
++	CHECK(write_fd >= 0);
++	/* Data delivery is deliberately split and larger than one read allocation. */
++	char payload[32768];
++	memset(payload, 'x', sizeof(payload));
++	for (size_t i = 0; i < sizeof(payload); i += 512)
++		CHECK(write(write_fd, payload + i, 512) == 512);
++	close(write_fd);
++	write_fd = -1;
++	CHECK(join(&w, thread));
++	CHECK(w.data && w.size == sizeof(payload) + 1);
++	CHECK(memcmp(w.data, payload, sizeof(payload)) == 0);
++	CHECK(w.data[sizeof(payload)] == 0);
++	free(w.data);
++
++	/* Empty transfer still has the legacy NUL terminator. */
++	CHECK(start(&w, &thread));
++	wlf_cliprdr_dispatch(clipboard);
++	close(write_fd);
++	write_fd = -1;
++	CHECK(join(&w, thread));
++	CHECK(w.data && w.size == 1 && w.data[0] == 0);
++	free(w.data);
++
++	/* No response/EOF from the local clipboard owner: disconnect releases read. */
++	CHECK(start(&w, &thread));
++	wlf_cliprdr_dispatch(clipboard);
++	CHECK(WaitForSingleObject(w.done, 0) == WAIT_TIMEOUT);
++	SetEvent(abort);
++	CHECK(join(&w, thread));
++	CHECK(!w.data && w.size == 0);
++	close(write_fd);
++	write_fd = -1;
++	ResetEvent(abort);
++
++	fail_open = TRUE;
++	CHECK(start(&w, &thread));
++	wlf_cliprdr_dispatch(clipboard);
++	CHECK(join(&w, thread));
++	CHECK(!w.data && w.size == 0);
++	fail_open = FALSE;
++
++	/* Exercise the real incoming callback as well: it must release the WinPR
++	 * clipboard lock before waiting for display-thread work. This checks dispatch
++	 * and response completion, not MIME conversion or the response payload. */
++	w.read = FALSE;
++	w.request_data = TRUE;
++	CHECK(start(&w, &thread));
++	ClipboardLock(clipboard->system);
++	wlf_cliprdr_dispatch(clipboard);
++	ClipboardUnlock(clipboard->system);
++	CHECK(write(write_fd, "hello", 5) == 5);
++	close(write_fd);
++	write_fd = -1;
++	CHECK(join(&w, thread));
++	CHECK(w.result == CHANNEL_RC_OK && atomic_load(&data_responses) == 1);
++	return TRUE;
++}
++
++int main(void)
++{
++	owner = GetCurrentThreadId();
++	freerdp* instance = freerdp_new();
++	if (!instance)
++		return 1;
++	instance->ContextSize = sizeof(wlfContext);
++	if (!freerdp_context_new(instance))
++		return 1;
++	wlfContext* context = (wlfContext*)instance->context;
++	wfClipboard* clipboard = wlf_clipboard_new(context);
++	if (!clipboard)
++		return 1;
++	/* No real seat is dereferenced by the UWAC doubles. */
++	clipboard->seat = (UwacSeat*)clipboard;
++	CliprdrClientContext channel = { .ClientFormatListResponse = format_response,
++		                             .ClientFormatDataResponse = data_response,
++		                             .rdpcontext = instance->context };
++	if (!wlf_cliprdr_init(clipboard, &channel))
++		return 1;
++	const BOOL ok = run_tests(clipboard, &channel, freerdp_abort_event(instance->context));
++	wlf_cliprdr_uninit(clipboard, &channel);
++	wlf_clipboard_free(clipboard);
++	freerdp_context_free(instance);
++	freerdp_free(instance);
++	if (!ok)
++		return 1;
++	puts("PASS: display-thread ownership, repeated offers, error propagation, pending/active "
++	     "cancellation, inline calls, pipe transfer, empty transfer, stalled-owner cancellation");
++	return 0;
++}
+diff --git a/client/Wayland/wlf_cliprdr.c b/client/Wayland/wlf_cliprdr.c
+index 2fbc73e83492..29becc75a332 100644
+--- a/client/Wayland/wlf_cliprdr.c
++++ b/client/Wayland/wlf_cliprdr.c
+@@ -21,6 +21,9 @@
+ #include <freerdp/config.h>
+ 
+ #include <stdlib.h>
++#include <errno.h>
++#include <poll.h>
++#include <unistd.h>
+ 
+ #include <winpr/crt.h>
+ #include <winpr/image.h>
+@@ -77,6 +80,17 @@ typedef struct
+ 	const char* responseMime;
+ } wlf_const_request;
+ 
++/* The cliprdr channel processes one callback at a time. Keep the callback's
++ * arguments alive until the display thread has completed (or cancelled) it. */
++typedef UINT (*wlf_display_call)(wfClipboard* clipboard, void* arg);
++typedef struct
++{
++	wlf_display_call call;
++	void* arg;
++	HANDLE done;
++	UINT result;
++} wlf_display_request;
++
+ struct wlf_clipboard
+ {
+ 	wlfContext* wfc;
+@@ -99,8 +113,167 @@ struct wlf_clipboard
+ 	CliprdrFileContext* file;
+ 
+ 	wQueue* request_queue;
++
++	DWORD displayThread;
++	CRITICAL_SECTION displayLock;
++	HANDLE displayEvent;
++	wlf_display_request* displayRequest;
+ };
+ 
++/* Only the display thread executes UWAC calls. Do not hold displayLock while
++ * dispatching: Wayland callbacks can re-enter clipboard handling. */
++HANDLE wlf_cliprdr_get_event_handle(wfClipboard* clipboard)
++{
++	return clipboard ? clipboard->displayEvent : nullptr;
++}
++
++BOOL wlf_cliprdr_dispatch(wfClipboard* clipboard)
++{
++	if (!clipboard)
++		return FALSE;
++	WINPR_ASSERT(GetCurrentThreadId() == clipboard->displayThread);
++
++	EnterCriticalSection(&clipboard->displayLock);
++	wlf_display_request* request = clipboard->displayRequest;
++	clipboard->displayRequest = nullptr;
++	ResetEvent(clipboard->displayEvent);
++	LeaveCriticalSection(&clipboard->displayLock);
++
++	if (request)
++	{
++		request->result = request->call(clipboard, request->arg);
++		SetEvent(request->done);
++	}
++	return request != nullptr;
++}
++
++static UINT wlf_cliprdr_invoke(wfClipboard* clipboard, wlf_display_call call, void* arg)
++{
++	HANDLE abortEvent = freerdp_abort_event(&clipboard->wfc->common.context);
++	if (WaitForSingleObject(abortEvent, 0) == WAIT_OBJECT_0)
++		return ERROR_OPERATION_ABORTED;
++
++	/* Also support a channel callback running on the display thread. */
++	if (GetCurrentThreadId() == clipboard->displayThread)
++		return call(clipboard, arg);
++
++	wlf_display_request request = { .call = call, .arg = arg, .result = ERROR_OPERATION_ABORTED };
++	request.done = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	if (!request.done)
++		return ERROR_NOT_ENOUGH_MEMORY;
++
++	EnterCriticalSection(&clipboard->displayLock);
++	/* There is only one cliprdr worker. A second producer is a programming error. */
++	WINPR_ASSERT(!clipboard->displayRequest);
++	clipboard->displayRequest = &request;
++	SetEvent(clipboard->displayEvent);
++	LeaveCriticalSection(&clipboard->displayLock);
++
++	const HANDLE handles[] = { request.done, abortEvent };
++	const DWORD status = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, INFINITE);
++	if (status != WAIT_OBJECT_0)
++	{
++		EnterCriticalSection(&clipboard->displayLock);
++		const BOOL pending = (clipboard->displayRequest == &request);
++		if (pending)
++		{
++			clipboard->displayRequest = nullptr;
++			ResetEvent(clipboard->displayEvent);
++		}
++		LeaveCriticalSection(&clipboard->displayLock);
++		/* A dispatched call still owns the borrowed arguments. Wait for its
++		 * completion before returning, even if the RDP connection was aborted. */
++		if (!pending)
++			WaitForSingleObject(request.done, INFINITE);
++		request.result = ERROR_OPERATION_ABORTED;
++	}
++	CloseHandle(request.done);
++	return request.result;
++}
++
++typedef struct
++{
++	const char* mime;
++	int fd;
++} wlf_data_request;
++
++static UINT wlf_cliprdr_open_data(wfClipboard* clipboard, void* arg)
++{
++	wlf_data_request* request = arg;
++	request->fd = UwacClipboardDataGetFd(clipboard->seat, request->mime);
++	return (request->fd >= 0) ? CHANNEL_RC_OK : ERROR_INTERNAL_ERROR;
++}
++
++/* Read only the pipe on the channel worker; never dispatch Wayland here.
++ * A non-responsive clipboard owner must not prevent RDP disconnect. */
++static char* wlf_cliprdr_read_data(wfClipboard* clipboard, const char* mime, size_t* size)
++{
++	wlf_data_request request = { .mime = mime, .fd = -1 };
++	char* data = nullptr;
++	size_t used = 0;
++	size_t capacity = 0;
++	BOOL success = FALSE;
++
++	*size = 0;
++	if (wlf_cliprdr_invoke(clipboard, wlf_cliprdr_open_data, &request) != CHANNEL_RC_OK)
++		goto out;
++	const int abortFd =
++	    GetEventFileDescriptor(freerdp_abort_event(&clipboard->wfc->common.context));
++	if (abortFd < 0)
++		goto out;
++	struct pollfd fds[] = { { .fd = abortFd, .events = POLLIN },
++		                    { .fd = request.fd, .events = POLLIN } };
++	for (;;)
++	{
++		const int status = poll(fds, ARRAYSIZE(fds), -1);
++		if (status < 0)
++		{
++			if (errno == EINTR)
++				continue;
++			goto out;
++		}
++		if (fds[0].revents || (fds[1].revents & (POLLERR | POLLNVAL)))
++			goto out;
++		/* POLLHUP is also readable: drain buffered data, then observe EOF. */
++		if (!(fds[1].revents & (POLLIN | POLLHUP)))
++			continue;
++		if (capacity - used < 1024)
++		{
++			if (capacity > SIZE_MAX - 4096)
++				goto out;
++			capacity += 4096;
++			char* tmp = realloc(data, capacity);
++			if (!tmp)
++				goto out;
++			data = tmp;
++		}
++		const ssize_t n = read(request.fd, data + used, capacity - used - 1);
++		if (n < 0)
++		{
++			if ((errno == EINTR) || (errno == EAGAIN))
++				continue;
++			goto out;
++		}
++		if (n == 0)
++		{
++			data[used] = '\0';
++			*size = used + 1; /* Preserve UwacClipboardDataGet's trailing NUL. */
++			success = TRUE;
++			break;
++		}
++		used += (size_t)n;
++	}
++out:
++	if (request.fd >= 0)
++		close(request.fd);
++	if (!success)
++	{
++		free(data);
++		data = nullptr;
++	}
++	return data;
++}
++
+ static void wlf_request_free(void* rq)
+ {
+ 	wlf_request* request = rq;
+@@ -583,20 +756,14 @@ static void wlf_cliprdr_cancel_data(UwacSeat* seat, void* context)
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
+-static UINT wlf_cliprdr_server_format_list(CliprdrClientContext* context,
+-                                           const CLIPRDR_FORMAT_LIST* formatList)
++static UINT wlf_cliprdr_server_format_list_on_display(wfClipboard* clipboard, void* arg)
+ {
+ 	BOOL html = FALSE;
+ 	BOOL text = FALSE;
+ 	BOOL image = FALSE;
+ 	BOOL file = FALSE;
+ 
+-	if (!context || !context->custom)
+-		return ERROR_INVALID_PARAMETER;
+-
+-	wfClipboard* clipboard = cliprdr_file_context_get_context(context->custom);
+-	WINPR_ASSERT(clipboard);
+-
++	const CLIPRDR_FORMAT_LIST* formatList = arg;
+ 	wlf_cliprdr_free_server_formats(clipboard);
+ 	if (!cliprdr_file_context_clear(clipboard->file))
+ 		return ERROR_INTERNAL_ERROR;
+@@ -693,11 +860,22 @@ static UINT wlf_cliprdr_server_format_list(CliprdrClientContext* context,
+ 			UwacClipboardOfferCreate(clipboard->seat, mime_image[x]);
+ 	}
+ 
+-	UwacClipboardOfferAnnounce(clipboard->seat, clipboard, wlf_cliprdr_transfer_data,
+-	                           wlf_cliprdr_cancel_data);
++	if (UwacClipboardOfferAnnounce(clipboard->seat, clipboard, wlf_cliprdr_transfer_data,
++	                               wlf_cliprdr_cancel_data) != UWAC_SUCCESS)
++		return ERROR_INTERNAL_ERROR;
+ 	return wlf_cliprdr_send_client_format_list_response(clipboard, TRUE);
+ }
+ 
++static UINT wlf_cliprdr_server_format_list(CliprdrClientContext* context,
++                                           const CLIPRDR_FORMAT_LIST* formatList)
++{
++	if (!context || !context->custom || !formatList)
++		return ERROR_INVALID_PARAMETER;
++	wfClipboard* clipboard = cliprdr_file_context_get_context(context->custom);
++	return wlf_cliprdr_invoke(clipboard, wlf_cliprdr_server_format_list_on_display,
++	                          (void*)formatList);
++}
++
+ /**
+  * Function description
+  *
+@@ -780,7 +958,10 @@ wlf_cliprdr_server_format_data_request(CliprdrClientContext* context,
+ 			break;
+ 	}
+ 
+-	data = UwacClipboardDataGet(clipboard->seat, mime, &size);
++	/* The display thread can need the WinPR clipboard lock while we wait. */
++	ClipboardUnlock(clipboard->system);
++	data = wlf_cliprdr_read_data(clipboard, mime, &size);
++	ClipboardLock(clipboard->system);
+ 
+ 	if (!data || (size > UINT32_MAX))
+ 		goto fail;
+@@ -946,6 +1127,11 @@ wfClipboard* wlf_clipboard_new(wlfContext* wfc)
+ 		goto fail;
+ 
+ 	InitializeCriticalSection(&clipboard->lock);
++	InitializeCriticalSection(&clipboard->displayLock);
++	clipboard->displayThread = GetCurrentThreadId();
++	clipboard->displayEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
++	if (!clipboard->displayEvent)
++		goto fail;
+ 	clipboard->wfc = wfc;
+ 	channels = wfc->common.context.channels;
+ 	clipboard->log = WLog_Get(TAG);
+@@ -995,6 +1181,10 @@ void wlf_clipboard_free(wfClipboard* clipboard)
+ 	Queue_Free(clipboard->request_queue);
+ 	LeaveCriticalSection(&clipboard->lock);
+ 	DeleteCriticalSection(&clipboard->lock);
++	WINPR_ASSERT(!clipboard->displayRequest);
++	if (clipboard->displayEvent)
++		CloseHandle(clipboard->displayEvent);
++	DeleteCriticalSection(&clipboard->displayLock);
+ 	free(clipboard);
+ }
+ 
+diff --git a/client/Wayland/wlf_cliprdr.h b/client/Wayland/wlf_cliprdr.h
+index 07d58bcff9a8..bc4b8c0b097c 100644
+--- a/client/Wayland/wlf_cliprdr.h
++++ b/client/Wayland/wlf_cliprdr.h
+@@ -31,6 +31,10 @@ void wlf_clipboard_free(wfClipboard* clipboard);
+ BOOL wlf_cliprdr_init(wfClipboard* clipboard, CliprdrClientContext* cliprdr);
+ BOOL wlf_cliprdr_uninit(wfClipboard* clipboard, CliprdrClientContext* cliprdr);
+ 
++/* Called by the display/main thread; the event wakes it for channel requests. */
++HANDLE wlf_cliprdr_get_event_handle(wfClipboard* clipboard);
++BOOL wlf_cliprdr_dispatch(wfClipboard* clipboard);
++
+ BOOL wlf_cliprdr_handle_event(wfClipboard* clipboard, const UwacClipboardEvent* event);
+ 
+ #endif /* FREERDP_CLIENT_WAYLAND_CLIPRDR_H */
+diff --git a/client/Wayland/wlfreerdp.c b/client/Wayland/wlfreerdp.c
+index db3dba6e9fc3..b9f6a08401e3 100644
+--- a/client/Wayland/wlfreerdp.c
++++ b/client/Wayland/wlfreerdp.c
+@@ -316,6 +316,7 @@ static void wl_post_disconnect(freerdp* instance)
+ 	wlfContext* context = (wlfContext*)instance->context;
+ 	gdi_free(instance);
+ 	wlf_clipboard_free(context->clipboard);
++	context->clipboard = nullptr;
+ 	wlf_disp_free(context->disp);
+ 
+ 	if (context->window)
+@@ -511,6 +512,13 @@ static int wlfreerdp_run(freerdp* instance)
+ 			break;
+ 		}
+ 
++		HANDLE clipboardEvent = wlf_cliprdr_get_event_handle(context->clipboard);
++		if (clipboardEvent)
++		{
++			if (count >= ARRAYSIZE(handles))
++				break;
++			handles[count++] = clipboardEvent;
++		}
+ 		status = WaitForMultipleObjects(count, handles, FALSE, INFINITE);
+ 
+ 		if (WAIT_FAILED == status)
+@@ -525,6 +533,15 @@ static int wlfreerdp_run(freerdp* instance)
+ 			break;
+ 		}
+ 
++		/* A clipboard roundtrip can queue UWAC events; a receive can leave
++		 * output pending after EAGAIN. Service both before waiting again. */
++		if (!context->closed && wlf_cliprdr_dispatch(context->clipboard) &&
++		    !handle_uwac_events(instance, context->display))
++		{
++			WLog_Print(context->log, WLOG_ERROR, "error handling clipboard UWAC events");
++			break;
++		}
++
+ 		if (context->closed)
+ 		{
+ 			WLog_Print(context->log, WLOG_INFO, "Closed from Wayland");
+diff --git a/uwac/include/uwac/uwac.h b/uwac/include/uwac/uwac.h
+index 59b96d083ae2..81845fdecae6 100644
+--- a/uwac/include/uwac/uwac.h
++++ b/uwac/include/uwac/uwac.h
+@@ -641,9 +641,16 @@ extern "C"
+ 	 */
+ 	UWAC_API UwacReturnCode UwacClipboardOfferDestroy(UwacSeat* seat);
+ 	UWAC_API UwacReturnCode UwacClipboardOfferCreate(UwacSeat* seat, const char* mime);
++	/* May dispatch the default event queue; call on its owning thread. */
+ 	UWAC_API UwacReturnCode UwacClipboardOfferAnnounce(UwacSeat* seat, void* context,
+ 	                                                   UwacDataTransferHandler transfer,
+ 	                                                   UwacCancelDataTransferHandler cancel);
++	/**
++	 * Start a clipboard receive on the display thread without dispatching events.
++	 * Returns a nonblocking, close-on-exec read fd owned by the caller, or -1.
++	 * The fd may be read on a worker; the display thread must keep dispatching.
++	 */
++	UWAC_API int UwacClipboardDataGetFd(UwacSeat* seat, const char* mime);
+ 	UWAC_API void* UwacClipboardDataGet(UwacSeat* seat, const char* mime, size_t* size);
+ 
+ 	/**
+diff --git a/uwac/libuwac/CMakeLists.txt b/uwac/libuwac/CMakeLists.txt
+index 52edf1c7c8ea..516cf5f23d55 100644
+--- a/uwac/libuwac/CMakeLists.txt
++++ b/uwac/libuwac/CMakeLists.txt
+@@ -104,5 +104,5 @@ endif()
+ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "uwac")
+ 
+ if(BUILD_TESTING)
+-  #	add_subdirectory(test)
++  add_subdirectory(test)
+ endif()
+diff --git a/uwac/libuwac/test/CMakeLists.txt b/uwac/libuwac/test/CMakeLists.txt
+new file mode 100644
+index 000000000000..5ac0fa86fd77
+--- /dev/null
++++ b/uwac/libuwac/test/CMakeLists.txt
+@@ -0,0 +1,4 @@
++add_executable(TestUwacClipboard TestUwacClipboard.c)
++target_link_libraries(TestUwacClipboard PRIVATE uwac ${WAYLAND_LIBS})
++add_test(NAME TestUwacClipboard COMMAND TestUwacClipboard)
++set_tests_properties(TestUwacClipboard PROPERTIES TIMEOUT 10)
+diff --git a/uwac/libuwac/test/TestUwacClipboard.c b/uwac/libuwac/test/TestUwacClipboard.c
+new file mode 100644
+index 000000000000..96d011c6d3aa
+--- /dev/null
++++ b/uwac/libuwac/test/TestUwacClipboard.c
+@@ -0,0 +1,181 @@
++/*
++ * UWAC clipboard synchronization regression.
++ * Licensed under the Apache License, Version 2.0.
++ * Wayland calls are deterministic test doubles; execute the real UWAC code.
++ */
++#include "../uwac-priv.h"
++#include <fcntl.h>
++#include <unistd.h>
++#include <errno.h>
++
++/* Private UWAC helpers not used by the tested paths. Unexpected calls fail. */
++UwacErrorHandler uwacErrorHandler = NULL;
++UwacEvent* UwacDisplayNewEvent(UwacDisplay* display, int type)
++{
++	(void)display;
++	(void)type;
++	abort();
++}
++void* xrealloc(void* data, size_t size)
++{
++	return realloc(data, size);
++}
++
++static const struct wl_callback_listener* listener;
++static void* listener_data;
++static int dispatched;
++static int destroyed;
++static int roundtrips;
++static int received;
++static int write_fd;
++static int flush_result;
++static bool dispatch_fail;
++static bool sync_fail;
++static bool listener_fail;
++static bool roundtrip_fail;
++static uint32_t callback_serial;
++static uint32_t selection_serial;
++static struct wl_callback* callback_token = (struct wl_callback*)&listener;
++
++static struct wl_callback* test_sync(struct wl_display* display)
++{
++	(void)display;
++	return sync_fail ? NULL : callback_token;
++}
++static int test_add_listener(struct wl_callback* callback,
++                             const struct wl_callback_listener* handlers, void* data)
++{
++	(void)callback;
++	listener = handlers;
++	listener_data = data;
++	return listener_fail ? -1 : 0;
++}
++static void test_destroy(struct wl_callback* callback)
++{
++	(void)callback;
++	destroyed++;
++	listener = NULL;
++	listener_data = NULL;
++}
++static int test_dispatch(struct wl_display* display)
++{
++	(void)display;
++	dispatched++;
++	if (dispatch_fail)
++		return -1;
++	listener->done(listener_data, callback_token, callback_serial);
++	return 1;
++}
++static int test_roundtrip(struct wl_display* display)
++{
++	(void)display;
++	roundtrips++;
++	return roundtrip_fail ? -1 : 1;
++}
++static void test_selection(struct wl_data_device* device, struct wl_data_source* source,
++                           uint32_t serial)
++{
++	(void)device;
++	(void)source;
++	selection_serial = serial;
++}
++static int test_flush(struct wl_display* display)
++{
++	(void)display;
++	return flush_result;
++}
++static void test_receive(struct wl_data_offer* offer, const char* mime, int fd)
++{
++	(void)offer;
++	(void)mime;
++	received++;
++	write_fd = fd;
++	const char bytes[] = "hello";
++	if (write(fd, bytes, sizeof(bytes)) != sizeof(bytes))
++		abort();
++}
++
++#define wl_display_sync test_sync
++#define wl_callback_add_listener test_add_listener
++#define wl_callback_destroy test_destroy
++#define wl_display_dispatch test_dispatch
++#define wl_display_roundtrip test_roundtrip
++#define wl_data_device_set_selection test_selection
++#define wl_display_flush test_flush
++#define wl_data_offer_receive test_receive
++#include "../uwac-clipboard.c"
++
++#define CHECK(x)                                                    \
++	do                                                              \
++	{                                                               \
++		if (!(x))                                                   \
++		{                                                           \
++			fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); \
++			return 1;                                               \
++		}                                                           \
++	} while (0)
++
++int main(void)
++{
++	UwacDisplay display = { 0 };
++	UwacSeat seat = { .display = &display };
++	seat.offer = (struct wl_data_offer*)&seat;
++	/* A sync serial may be zero. Completion is separate from its value. */
++	CHECK(UwacClipboardOfferAnnounce(&seat, NULL, NULL, NULL) == UWAC_SUCCESS);
++	CHECK(dispatched == 1 && destroyed == 1 && roundtrips == 1);
++	CHECK(selection_serial == 0 && !seat.ignore_announcement);
++	callback_serial = 123;
++	CHECK(UwacClipboardOfferAnnounce(&seat, NULL, NULL, NULL) == UWAC_SUCCESS);
++	CHECK(selection_serial == 123 && destroyed == 2);
++
++	dispatch_fail = true;
++	CHECK(UwacClipboardOfferAnnounce(&seat, NULL, NULL, NULL) == UWAC_ERROR_INTERNAL);
++	CHECK(destroyed == 3 && !seat.ignore_announcement && roundtrips == 2);
++	dispatch_fail = false;
++
++	sync_fail = true;
++	CHECK(UwacClipboardOfferAnnounce(&seat, NULL, NULL, NULL) == UWAC_ERROR_INTERNAL);
++	CHECK(destroyed == 3 && !seat.ignore_announcement);
++	sync_fail = false;
++	listener_fail = true;
++	CHECK(UwacClipboardOfferAnnounce(&seat, NULL, NULL, NULL) == UWAC_ERROR_INTERNAL);
++	CHECK(destroyed == 4 && !seat.ignore_announcement);
++	listener_fail = false;
++
++	roundtrip_fail = true;
++	CHECK(UwacClipboardOfferAnnounce(&seat, NULL, NULL, NULL) == UWAC_ERROR_INTERNAL);
++	CHECK(destroyed == 5 && !seat.ignore_announcement);
++	roundtrip_fail = false;
++
++	const int old_dispatch = dispatched;
++	const int old_roundtrips = roundtrips;
++	const int fd = UwacClipboardDataGetFd(&seat, "text/plain");
++	CHECK(fd >= 0 && received == 1);
++	CHECK(dispatched == old_dispatch && roundtrips == old_roundtrips);
++	CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
++	CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
++	char buf[16] = { 0 };
++	CHECK(read(fd, buf, sizeof(buf)) == 6);
++	CHECK(strcmp(buf, "hello") == 0);
++	CHECK(read(fd, buf, sizeof(buf)) == 0);
++	close(fd);
++	errno = 0;
++	CHECK(fcntl(write_fd, F_GETFD) == -1 && errno == EBADF);
++
++	flush_result = -1;
++	errno = EPIPE;
++	CHECK(UwacClipboardDataGetFd(&seat, "text/plain") == -1);
++	CHECK(fcntl(write_fd, F_GETFD) == -1);
++	/* Backpressure leaves the request queued for the display loop to flush. */
++	errno = EAGAIN;
++	const int pending = UwacClipboardDataGetFd(&seat, "text/plain");
++	CHECK(pending >= 0);
++	close(pending);
++	CHECK(UwacClipboardDataGetFd(NULL, "text/plain") == -1);
++	CHECK(UwacClipboardDataGetFd(&seat, NULL) == -1);
++	seat.offer = NULL;
++	CHECK(UwacClipboardDataGetFd(&seat, "text/plain") == -1);
++	puts("PASS: zero/nonzero sync serial, callback cleanup, disconnect/listener/sync/roundtrip "
++	     "errors, receive without dispatch, fd flags/EOF/error cleanup");
++	return 0;
++}
+diff --git a/uwac/libuwac/uwac-clipboard.c b/uwac/libuwac/uwac-clipboard.c
+index f8c436c5208c..94b35ddc8006 100644
+--- a/uwac/libuwac/uwac-clipboard.c
++++ b/uwac/libuwac/uwac-clipboard.c
+@@ -24,6 +24,7 @@
+ #include "uwac-utils.h"
+ 
+ #include <stdio.h>
++#include <errno.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <assert.h>
+@@ -185,26 +186,40 @@ UwacReturnCode UwacClipboardOfferCreate(UwacSeat* seat, const char* mime)
+ 	return UWAC_SUCCESS;
+ }
+ 
++typedef struct
++{
++	bool done;
++	uint32_t serial;
++} UwacSyncResult;
++
+ static void callback_done(void* data, struct wl_callback* callback, uint32_t serial)
+ {
+-	*(uint32_t*)data = serial;
++	UwacSyncResult* result = data;
++	result->serial = serial;
++	result->done = true;
+ }
+ 
+ static const struct wl_callback_listener callback_listener = { .done = callback_done };
+ 
+-static uint32_t get_serial(UwacSeat* s)
++static bool get_serial(UwacSeat* s, uint32_t* serial)
+ {
+-	struct wl_callback* callback = nullptr;
+-	uint32_t serial = 0;
+-	callback = wl_display_sync(s->display->display);
+-	wl_callback_add_listener(callback, &callback_listener, &serial);
+-
+-	while (serial == 0)
++	UwacSyncResult result = { 0 };
++	struct wl_callback* callback = wl_display_sync(s->display->display);
++	if (!callback)
++		return false;
++	if (wl_callback_add_listener(callback, &callback_listener, &result) < 0)
++		goto fail;
++	while (!result.done)
+ 	{
+-		wl_display_dispatch(s->display->display);
++		if (wl_display_dispatch(s->display->display) < 0)
++			goto fail;
+ 	}
+-
+-	return serial;
++	*serial = result.serial;
++	wl_callback_destroy(callback);
++	return true;
++fail:
++	wl_callback_destroy(callback);
++	return false;
+ }
+ 
+ UwacReturnCode UwacClipboardOfferAnnounce(UwacSeat* seat, void* context,
+@@ -218,10 +233,41 @@ UwacReturnCode UwacClipboardOfferAnnounce(UwacSeat* seat, void* context,
+ 	seat->transfer_data = transfer;
+ 	seat->cancel_data = cancel;
+ 	seat->ignore_announcement = true;
+-	wl_data_device_set_selection(seat->data_device, seat->data_source, get_serial(seat));
+-	wl_display_roundtrip(seat->display->display);
++	uint32_t serial = 0;
++	bool success = get_serial(seat, &serial);
++	if (success)
++	{
++		wl_data_device_set_selection(seat->data_device, seat->data_source, serial);
++		success = (wl_display_roundtrip(seat->display->display) >= 0);
++	}
+ 	seat->ignore_announcement = false;
+-	return UWAC_SUCCESS;
++	return success ? UWAC_SUCCESS : UWAC_ERROR_INTERNAL;
++}
++
++int UwacClipboardDataGetFd(UwacSeat* seat, const char* mime)
++{
++	int fds[2] = { -1, -1 };
++	if (!seat || !mime || !seat->offer)
++		return -1;
++	if (pipe(fds) < 0)
++		return -1;
++	if ((fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0) || (fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0) ||
++	    (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0))
++		goto fail;
++
++	wl_data_offer_receive(seat->offer, mime, fds[1]);
++	close(fds[1]);
++	fds[1] = -1;
++	/* Do not roundtrip here: that would dispatch callbacks on the caller's
++	 * thread. The caller's normal display loop handles events and flushing. */
++	if ((wl_display_flush(seat->display->display) < 0) && (errno != EAGAIN))
++		goto fail;
++	return fds[0];
++fail:
++	close(fds[0]);
++	if (fds[1] >= 0)
++		close(fds[1]);
++	return -1;
+ }
+ 
+ void* UwacClipboardDataGet(UwacSeat* seat, const char* mime, size_t* size)
+
+From d88c93e6b744041595c0d9f7b1a94e6abe00c0a8 Mon Sep 17 00:00:00 2001
+From: Lorenzo Marroccoli <lollo0296@gmail.com>
+Date: Fri, 13 Nov 2026 13:18:08 +0100
+Subject: [PATCH 2/2] fix(wayland): return converted non-file clipboard data
+
+---
+ client/Wayland/test/TestWaylandClipboard.c | 8 ++++++--
+ client/Wayland/wlf_cliprdr.c               | 7 +++++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/client/Wayland/test/TestWaylandClipboard.c b/client/Wayland/test/TestWaylandClipboard.c
+index 8337ef534539..f1558320e593 100644
+--- a/client/Wayland/test/TestWaylandClipboard.c
++++ b/client/Wayland/test/TestWaylandClipboard.c
+@@ -117,7 +117,11 @@ static UINT data_response(CliprdrClientContext* context,
+                           const CLIPRDR_FORMAT_DATA_RESPONSE* response)
+ {
+ 	WINPR_UNUSED(context);
+-	WINPR_UNUSED(response);
++	const BYTE expected[] = { 'h', 0, 'e', 0, 'l', 0, 'l', 0, 'o', 0, 0, 0 };
++	CHECK(response->common.msgFlags == CB_RESPONSE_OK);
++	CHECK(response->common.dataLen == sizeof(expected));
++	CHECK(response->requestedFormatData);
++	CHECK(memcmp(response->requestedFormatData, expected, sizeof(expected)) == 0);
+ 	atomic_fetch_add(&data_responses, 1);
+ 	return CHANNEL_RC_OK;
+ }
+@@ -305,7 +309,7 @@ static BOOL run_tests(wfClipboard* clipboard, CliprdrClientContext* channel, HAN
+ 
+ 	/* Exercise the real incoming callback as well: it must release the WinPR
+ 	 * clipboard lock before waiting for display-thread work. This checks dispatch
+-	 * and response completion, not MIME conversion or the response payload. */
++	 * and the complete UTF-16 response payload. */
+ 	w.read = FALSE;
+ 	w.request_data = TRUE;
+ 	CHECK(start(&w, &thread));
+diff --git a/client/Wayland/wlf_cliprdr.c b/client/Wayland/wlf_cliprdr.c
+index 29becc75a332..ca9748ea47af 100644
+--- a/client/Wayland/wlf_cliprdr.c
++++ b/client/Wayland/wlf_cliprdr.c
+@@ -993,10 +993,17 @@ wlf_cliprdr_server_format_data_request(CliprdrClientContext* context,
+ 			if (error)
+ 				goto fail;
+ 		}
++		else
++		{
++			ddata = (BYTE*)data;
++			dsize = len;
++			data = nullptr;
++		}
+ 	}
+ fail:
+ 	ClipboardUnlock(clipboard->system);
+ 	rc = wlf_cliprdr_send_data_response(clipboard, ddata, dsize);
++	free(ddata);
+ 	free(data);
+ 	return rc;
+ }
