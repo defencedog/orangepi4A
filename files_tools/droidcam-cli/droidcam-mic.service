@@ -1,0 +1,14 @@
+[Unit]
+Description=DroidCam phone microphone -> PipeWire source "DroidCam"
+Documentation=file:%h/.local/bin/droidcam-mic.sh
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/droidcam-mic.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
