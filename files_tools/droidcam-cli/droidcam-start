@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# droidcam-start - one command to bring up the DroidCam phone webcam + microphone.
+#
+#   droidcam-start
+#
+#   1. asks for the phone IP (remembered for next time in
+#      ~/.config/droidcam/phone-ip)
+#   2. starts `droidcam-cli` first: video -> /dev/video5, audio -> ALSA loopback
+#   3. then starts the user unit `droidcam-mic.service`, which mirrors the phone
+#      mic onto PipeWire as the "DroidCam" source
+#   4. keeps running; on Ctrl-C (or when the client drops) it stops the mic
+#      service and the client again, so the bridge does not sit in memory
+#
+# droidcam-mic.service is deliberately NOT enabled at boot; it lives only while
+# this launcher runs. Start the mic unit by hand only if you already run the
+# client yourself.
+set -u
+
+CLI_BIN="${DROIDCAM_CLI:-droidcam-cli}"
+DEV="${DROIDCAM_DEV:-/dev/video5}"
+PORT="${DROIDCAM_PORT:-4747}"
+SERVICE="${DROIDCAM_SERVICE:-droidcam-mic.service}"
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/droidcam"
+STATE_FILE="$STATE_DIR/phone-ip"
+
+# User services / libpulse need the user's runtime dir to find PipeWire.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
+    export PULSE_SERVER="${PULSE_SERVER:-unix:$XDG_RUNTIME_DIR/pulse/native}"
+fi
+
+die() { printf 'droidcam-start: %s\n' "$*" >&2; exit 1; }
+
+command -v "$CLI_BIN" >/dev/null 2>&1 || die "'$CLI_BIN' not found in PATH"
+command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
+
+# Warn if a client is already connected: the classic app is single-client.
+if existing="$(pgrep -x droidcam-cli 2>/dev/null)" && [ -n "$existing" ]; then
+    printf 'droidcam-start: a droidcam-cli is already running (pid %s).\n' \
+        "$(echo "$existing" | tr '\n' ' ')"
+    printf '               The classic app allows one client; continuing may override it.\n'
+    read -r -p 'Continue? [y/N] ' ans
+    case "$ans" in [yY]*) ;; *) echo 'aborted.'; exit 1 ;; esac
+fi
+
+# ---- 1. ask for the phone IP (default: last used) ----
+last=''
+[ -r "$STATE_FILE" ] && last="$(<"$STATE_FILE" 2>/dev/null)"
+if [ -n "$last" ]; then
+    read -r -p "DroidCam phone IP [$last]: " ip
+    ip="${ip:-$last}"
+else
+    read -r -p 'DroidCam phone IP (shown in the phone app): ' ip
+fi
+[ -n "$ip" ] || die 'no IP given'
+mkdir -p "$STATE_DIR" && printf '%s\n' "$ip" > "$STATE_FILE"
+
+# ---- 2. start the client first ----
+echo "droidcam-start: client -> $ip:$PORT  (video $DEV, audio via snd-aloop)"
+"$CLI_BIN" -a -v -nocontrols -dev="$DEV" "$ip" "$PORT" &
+cli_pid=$!
+
+cleanup() {
+    trap - EXIT INT TERM
+    echo
+    echo 'droidcam-start: shutting down'
+    systemctl --user stop "$SERVICE" >/dev/null 2>&1 || true
+    if kill -0 "$cli_pid" 2>/dev/null; then
+        kill "$cli_pid" 2>/dev/null || true
+        wait "$cli_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# ---- 3. give the client a moment, then bring the bridge up ----
+sleep 2
+kill -0 "$cli_pid" 2>/dev/null || die "client exited immediately - check IP $ip and the phone app"
+echo "droidcam-start: starting $SERVICE"
+systemctl --user start "$SERVICE" || echo 'droidcam-start: warning: could not start the mic service' >&2
+
+echo "droidcam-start: up.  Video: $DEV   Mic: PipeWire source \"DroidCam\".  Ctrl-C to stop."
+# ---- 4. run until the client exits ----
+wait "$cli_pid"

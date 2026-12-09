@@ -66,7 +66,8 @@ answers the audio request this client makes.
 | `DroidCam_Webcam_Classic_6.28_APKPure.apk` | **Phone app** — classic DroidCam (`com.dev47apps.droidcam`, v6.28/112), the variant that supports the microphone stream |
 | `DroidCam_Webcam_Classic_6.28_APKPure.apk.sha256` | APK checksum |
 | `droidcam-mic.sh` | ALSA loopback → PipeWire `DroidCam` microphone bridge |
-| `droidcam-mic.service` | systemd **user** unit that keeps the bridge running |
+| `droidcam-mic.service` | systemd **user** unit that runs the bridge (started on demand) |
+| `droidcam-start` | One-command launcher: asks for the phone IP, starts the client, then the mic bridge |
 | `51-droidcam-aloop.conf` | WirePlumber rule that keeps PipeWire off the loopback card |
 | `bluetooth-kmod/` | *Optional / not used in this setup* — out-of-tree `rfcomm.ko` + `bnep.ko` for Bluetooth HFP/PAN. See its own README. |
 | `README.md` | This guide |
@@ -227,31 +228,33 @@ Quick one-off alternative without the rule:
 pactl set-card-profile alsa_card.platform-snd_aloop.0 off
 ```
 
-### 5.4 Install the permanent `DroidCam` microphone
+### 5.4 Install the `DroidCam` microphone (started on demand)
 
 The bridge script reads `hw:2,1,0` and feeds the PipeWire source. Install it as a
-**user** service:
+**user** service, but do **not** enable it at boot — `droidcam-start` (section
+6.0) starts it when you need it and stops it when you quit, so the bridge is not
+resident in memory the rest of the time:
 
 ```bash
 install -m 755 droidcam-mic.sh ~/.local/bin/droidcam-mic.sh
+install -m 755 droidcam-start  ~/.local/bin/droidcam-start
 mkdir -p ~/.config/systemd/user
 cp droidcam-mic.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now droidcam-mic.service
+systemctl --user disable --now droidcam-mic.service   # keep it OUT of boot
 ```
 
 The unit runs `~/.local/bin/droidcam-mic.sh`, restarts on failure, and waits for
 PipeWire. It is safe to start before `droidcam-cli`; when no client is sending
 audio the source is simply silent.
 
-Make the user services start at boot even without a graphical login (recommended
-for a headless / always-on Orange Pi):
+> Run the service by hand only if you already run the client yourself:
+>
+> ```bash
+> systemctl --user start droidcam-mic.service
+> ```
 
-```bash
-loginctl enable-linger "$USER"
-```
-
-Verify:
+Verify (while `droidcam-start` is running):
 
 ```bash
 systemctl --user status droidcam-mic.service
@@ -266,6 +269,14 @@ Live logs:
 ```bash
 journalctl --user -u droidcam-mic -f
 ```
+
+> Prefer the mic always available, even without the launcher? Then enable it at
+> boot instead — at the cost of the bridge always using memory:
+>
+> ```bash
+> systemctl --user enable --now droidcam-mic.service
+> loginctl enable-linger "$USER"   # start headless, without a graphical login
+> ```
 
 ### 5.5 Select `DroidCam` in apps and browsers
 
@@ -302,8 +313,8 @@ The app displays the IP address and port to pass to the client.
 
 ### 5.7 Manual audio test
 
-The service already holds `hw:2,1,0`, so test the **PipeWire source** directly
-(no need to stop anything):
+With `droidcam-start` running, the service holds `hw:2,1,0`, so test the
+**PipeWire source** directly (no need to stop anything):
 
 ```bash
 parec --device=droidcam_mic --rate=16000 --channels=1 --format=s16le > /tmp/mic.raw
@@ -327,6 +338,24 @@ systemctl --user start droidcam-mic
 
 The app shows the connection data. Pass the IP and port as two positional
 arguments.
+
+### 6.0 One command: `droidcam-start` (recommended)
+
+`droidcam-start` prompts for the phone IP, starts `droidcam-cli` **first**, then
+starts `droidcam-mic.service`, and stops both when you press Ctrl-C:
+
+```bash
+droidcam-start
+# DroidCam phone IP [192.168.1.78]: <Enter>
+```
+
+It remembers the last IP in `~/.config/droidcam/phone-ip` and offers it as the
+default. Because the mic unit is **not** enabled at boot, it only uses memory
+while the launcher is running. If a `droidcam-cli` is already connected (the
+classic app allows one client), the launcher asks before overriding it.
+
+The rest of this section documents the manual pieces it wraps, for when you want
+to run the client yourself.
 
 ### 6.1 Wi-Fi (this setup)
 
@@ -558,6 +587,32 @@ process already has the device open for capture — close that reader and retry.
   `bridging hw:2,1,0 -> droidcam_sink`.
 - Verify raw ALSA audio (stop the service first, section 5.7). If `raw.wav` is
   silent, the phone/client side is the problem.
+
+### 7.10 `ffmpeg`/`parec`: `Error opening input file droidcam_mic`
+
+The source exists — libpulse simply cannot reach your user's PipeWire/Pulse
+socket. This happens when the command runs without the user's runtime
+environment: typically under `sudo`/root, `cron`, a system service, or a plain
+SSH/non-login shell.
+
+Check in the **same shell**:
+
+```bash
+echo "$XDG_RUNTIME_DIR"   # expect /run/user/1000
+pactl info | head -1      # expect Socket: .../run/user/1000/pulse/native
+```
+
+Fix: run as your normal user (no `sudo`). If you must elevate or run from a
+service/SSH, point libpulse at the socket:
+
+```bash
+sudo XDG_RUNTIME_DIR=/run/user/1000 PULSE_SERVER=unix:/run/user/1000/pulse/native \
+  ffmpeg -f pulse -i droidcam_mic ...
+```
+
+> A wrong source **name** does not error — libpulse silently falls back to the
+> default source — so this message is always an environment/connection problem,
+> not a missing `droidcam_mic`.
 
 ---
 
