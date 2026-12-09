@@ -41,7 +41,7 @@ answers the audio request this client makes.
 | ALSA utils | `1.2.15.2` (`arecord`, `aplay`) |
 | `snd-aloop` | `index=2`, 8 substreams |
 | `v4l2loopback` | `/dev/video5`, label `DroidCam`, `exclusive_caps=1` |
-| Phone endpoint | `192.168.1.76:4747` (Wi-Fi) |
+| Phone endpoint | `192.168.1.76:4747` (Wi-Fi, DHCP — can change, e.g. `192.168.1.78`) |
 | Test date | 2026-12-08 |
 
 ### Verified end-to-end on this host (2026-12-08)
@@ -331,7 +331,8 @@ arguments.
 ### 6.1 Wi-Fi (this setup)
 
 ```bash
-droidcam-cli -a -v -nocontrols -dev=/dev/video5 192.168.1.76 4747
+PHONE=192.168.1.76     # IP shown in the app (DHCP-assigned — re-check if it fails)
+droidcam-cli -a -v -nocontrols -dev=/dev/video5 "$PHONE" 4747
 ```
 
 - `-a` enables audio (loopback → PipeWire `DroidCam`).
@@ -374,14 +375,13 @@ droidcam-cli -l 4747
 
 ### 6.6 Record a 10-second video + audio sample (optional)
 
-**ffmpeg one-liner.** Requires the `droidcam-mic` service running (it provides
-the `droidcam_mic` source) and `droidcam-cli -a` connected. Video is taken from
-the phone's MJPEG endpoint; audio from the `DroidCam` PipeWire source:
+**ffmpeg one-liner.** Requires `droidcam-cli` connected (its video is written to
+`/dev/video5`) and the `droidcam-mic` service running (audio comes from the
+`DroidCam` PipeWire source):
 
 ```bash
-IP=192.168.1.76
 ffmpeg -y -f pulse -i droidcam_mic \
-  -i "http://$IP:4747/video" \
+  -f v4l2 -i /dev/video5 \
   -t 10 -c:v libx264 -preset veryfast -pix_fmt yuv420p \
   -c:a aac -b:a 128k ~/droidcam-sample-10s.mp4
 ```
@@ -392,20 +392,22 @@ Inspect the result:
 ffprobe -hide_banner ~/droidcam-sample-10s.mp4
 ```
 
+> - Read video from the client's virtual camera **`/dev/video5`**, **not** from
+>   the phone's `http://<phone>:4747/video` MJPEG URL. The classic DroidCam app
+>   is **single-client**: while `droidcam-cli` is connected, the phone answers
+>   any second client with *"DroidCam is connected to another client"* (an HTML
+>   page), which `ffmpeg` reports as `Invalid data found when processing input`.
+>   Reading `/dev/video5` avoids that and works alongside the running client.
 > - Keep the phone microphone **unmuted** and the client connected. If the first
 >   moments come out silent the source was idle — simply record again.
-> - `ffmpeg -f v4l2 -i /dev/video5` blocks / reports `Device or resource busy`
->   because the client holds the device with `exclusive_caps=1`; the phone's
->   `/video` MJPEG endpoint (as above) is the reliable source of frames.
 > - If `-f pulse` input is not available in your `ffmpeg` build, use the two-step
 >   fallback below, which records the source with `parec` and then muxes.
 
 Fallback (two steps):
 
 ```bash
-IP=192.168.1.76
 timeout 11 parec --device=droidcam_mic --rate=16000 --channels=1 --format=s16le > /tmp/aud10.raw &
-ffmpeg -y -hide_banner -i "http://$IP:4747/video" -t 10 \
+ffmpeg -y -hide_banner -f v4l2 -i /dev/video5 -t 10 \
   -c:v libx264 -preset veryfast -pix_fmt yuv420p /tmp/vid10.mp4
 wait
 ffmpeg -y -hide_banner -i /tmp/vid10.mp4 \
@@ -464,7 +466,7 @@ rapidly, or Wi-Fi dropped. Reopen the app, then start **one** client and leave i
 running:
 
 ```bash
-droidcam-cli -a -v -nocontrols -dev=/dev/video5 192.168.1.76 4747
+droidcam-cli -a -v -nocontrols -dev=/dev/video5 <phone-ip> 4747
 ```
 
 ### 7.4 No microphone / silent audio — checklist
@@ -538,9 +540,15 @@ Log out and back in afterwards.
 
 ### 7.8 `ffmpeg` cannot read `/dev/video5` (`Device or resource busy`)
 
-The client holds the device with `exclusive_caps=1`. Either read the phone's
-MJPEG endpoint `http://<phone-ip>:4747/video`, or stop the client while
-capturing `/dev/video5` directly.
+`v4l2loopback` with `exclusive_caps=1` allows the client (producer) plus **one**
+capture reader at a time, so `ffmpeg -f v4l2 -i /dev/video5` normally works
+while `droidcam-cli` runs. You only get `Device or resource busy` when another
+process already has the device open for capture — close that reader and retry.
+
+> Do **not** fall back to the phone's `http://<phone-ip>:4747/video` MJPEG URL
+> for a second stream: the classic app is single-client and answers with an HTML
+> *"DroidCam is connected to another client"* page while `droidcam-cli` holds
+> the connection.
 
 ### 7.9 `DroidCam` appears in the list but the meter never moves
 
