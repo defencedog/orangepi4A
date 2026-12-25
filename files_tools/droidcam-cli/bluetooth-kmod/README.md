@@ -1,5 +1,7 @@
 # Bluetooth HFP/HSP + PAN kernel modules for the Orange Pi 4A
 
+> **Superseded by [`bluetooth_enable/`](../../../bluetooth_enable):** For a full standalone Bluetooth suite on Linux `6.18.44` — including `rfcomm.ko` **with TTY**, `bnep.ko` with multicast/protocol filters, `uhid.ko` (BLE HID), the BlueZ 5.85 `obex.service` OPP fix, and Desktop Computer Device Class — see [`bluetooth_enable/`](../../../bluetooth_enable).
+
 Two out-of-tree kernel modules, **`rfcomm.ko`** and **`bnep.ko`**, that add the
 Bluetooth profiles missing from the stock Orange Pi 4A kernel:
 

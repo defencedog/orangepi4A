@@ -1,4 +1,7 @@
 # OrangePi 4A Bluetooth Mouse
+
+> **Note for Linux `6.18.44` (Ubuntu 26.04 AurealNix) users:** You no longer need to recompile the entire kernel for `CONFIG_UHID` — the standalone [`bluetooth_enable/`](./bluetooth_enable) suite builds and installs an out-of-tree `uhid.ko` (alongside `rfcomm.ko` + TTY and `bnep.ko`) directly against the installed kernel headers.
+
 ## Cause
 Kernel was built with `CONFIG_UHID` disabled
 ```
