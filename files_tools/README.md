@@ -81,3 +81,30 @@ Native Wayland `wlfreerdp` with the clipboard-dispatch fix from FreeRDP PR #1417
 - **Patches:** Upstream PR patch and the exact applied 3.31.0 backport
 - **Requirements:** aarch64 / Wayland / Ubuntu 26.04 (tested on kernel 6.18.44)
 - **Documentation:** See [`freerdp-3.31.0-pr14177/README.md`](./freerdp-3.31.0-pr14177/README.md).
+
+---
+
+## 9. Bennu File Manager (`bennu_0.6.2.rc.7-3_arm64.deb`)
+
+Multi-column Linux desktop file manager written in Rust and Iced with built-in previews (text, Markdown, archives, PDF, Office, images, audio, and video) and virtualized large-directory views.
+
+- **Package:** [`./bennu_0.6.2.rc.7-3_arm64.deb`](./bennu_0.6.2.rc.7-3_arm64.deb) (`0.6.2~rc.7-3`, `arm64`)
+- **Install:** `sudo apt install ./bennu_0.6.2.rc.7-3_arm64.deb`
+
+---
+
+## 10. PaintFE Raster Image Editor (`paintfe_1.5.11-1_arm64.deb`)
+
+GPU-accelerated lightweight raster image editor with layers, brushes, filters, selections, color adjustments, animation, Rhai scripting, and bundled Paint.NET compatibility host ([kylejckson/PaintFE](https://github.com/kylejckson/PaintFE)).
+
+- **Package:** [`./paintfe_1.5.11-1_arm64.deb`](./paintfe_1.5.11-1_arm64.deb) (`1.5.11-1`, `arm64`)
+- **Install:** `sudo apt install ./paintfe_1.5.11-1_arm64.deb`
+
+---
+
+## 11. Pinta Image Editor (`pinta_3.2~git20261224+d879b18-1_arm64.deb`)
+
+Open-source drawing and image editing application built for ARM64 (`3.2` snapshot with GTK 4.8 and libadwaita 1.2 backport).
+
+- **Package:** [`./pinta_3.2~git20261224+d879b18-1_arm64.deb`](./pinta_3.2~git20261224+d879b18-1_arm64.deb) (`3.2~git20261224+d879b18-1`, `arm64`)
+- **Install:** `sudo apt install ./pinta_3.2~git20261224+d879b18-1_arm64.deb`
