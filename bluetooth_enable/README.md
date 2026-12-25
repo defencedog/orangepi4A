@@ -52,6 +52,12 @@ bluetooth_enable/
 ├── install.sh                   # Install .ko to extra/, depmod, autoload, Desktop class, obex drop-in, restart
 ├── uninstall.sh                 # Clean rollback of modules, autoload, obex drop-in, and main.conf backup
 ├── verify.sh                    # Live verification of lsmod, /proc/net/rfcomm, /dev/uhid, Class, OPP UUIDs, logs
+├── prebuilt/                    # Furnished prebuilt artifacts for Linux 6.18.44-g61025ec85b88 (aarch64)
+│   ├── rfcomm.ko                # Prebuilt RFCOMM (with TTY) module
+│   ├── bnep.ko                  # Prebuilt BNEP (with multicast/protocol filters) module
+│   ├── uhid.ko                  # Prebuilt UHID (/dev/uhid) module
+│   ├── bluetooth-opi4a-6.18.44-aarch64.tar.gz  # One-file ready-to-install bundle (no compiler/headers needed)
+│   └── SHA256SUMS               # Checksums for all prebuilt artifacts
 ├── config/
 │   ├── bluetooth-opi4a.conf     # /etc/modules-load.d/bluetooth-opi4a.conf
 │   └── obex-override.conf       # /etc/systemd/user/obex.service.d/override.conf (-P irmc,pbap)
@@ -64,6 +70,19 @@ bluetooth_enable/
 ---
 
 ## Quick Start
+
+### Option A: One-file Prebuilt Artifact (no kernel headers or compiler needed)
+
+Download [`prebuilt/bluetooth-opi4a-6.18.44-aarch64.tar.gz`](./prebuilt/bluetooth-opi4a-6.18.44-aarch64.tar.gz) (or individual `.ko` files under [`prebuilt/`](./prebuilt/)), verify with [`prebuilt/SHA256SUMS`](./prebuilt/SHA256SUMS), and install:
+
+```bash
+tar -xzf bluetooth-opi4a-6.18.44-aarch64.tar.gz
+cd bluetooth-opi4a-6.18.44
+sudo ./install.sh
+./verify.sh
+```
+
+### Option B: From Repo / Rebuild from Source
 
 ### 1. (Optional) Rebuild from source for your running kernel
 
@@ -109,13 +128,17 @@ Validated end-to-end on **Orange Pi 4A** (`6.18.44-g61025ec85b88`, Ubuntu 26.04 
 
 ---
 
-## Prebuilt Module SHA-256 Checksums (`6.18.44-g61025ec85b88`)
+## Prebuilt Artifacts & SHA-256 Checksums (`6.18.44-g61025ec85b88`)
+
+Direct prebuilt artifacts are published under [`prebuilt/`](./prebuilt/) with [`prebuilt/SHA256SUMS`](./prebuilt/SHA256SUMS):
 
 ```text
-8a5c1483c62cd264889d9a406e7ea87eeb6ac95981556d0a27a52de338dc3972  kernel/rfcomm/rfcomm.ko
-411a5db7a3838e60cb5e8ba9586bc21a50c479281760c82e575a00a540ae71da  kernel/bnep/bnep.ko
-81abc709de5a03926657de9d0a8ab52d1e498dbbf6f826b6a390ba4d2b2deb45  kernel/uhid/uhid.ko
+8a5c1483c62cd264889d9a406e7ea87eeb6ac95981556d0a27a52de338dc3972  prebuilt/rfcomm.ko
+411a5db7a3838e60cb5e8ba9586bc21a50c479281760c82e575a00a540ae71da  prebuilt/bnep.ko
+81abc709de5a03926657de9d0a8ab52d1e498dbbf6f826b6a390ba4d2b2deb45  prebuilt/uhid.ko
 ```
+
+(The bundle checksum for `prebuilt/bluetooth-opi4a-6.18.44-aarch64.tar.gz` is recorded in [`prebuilt/SHA256SUMS`](./prebuilt/SHA256SUMS).)
 
 ---
 
